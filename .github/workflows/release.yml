@@ -1,47 +1,91 @@
-name: Release next version
-run-name: Release version ${{ inputs.releaseVersion }}
-on:
-  workflow_dispatch:
-      inputs:
-          releaseVersion:
-              description: 'Version number to use for this release'
-              required: true
-              default: '2.x.x'
-          releaseNoteUrl:
-              description: 'Enter the location of edited release notes to use'
-              required: false
-jobs:
-  release:
-    runs-on: ubuntu-latest
-    steps:
-            - name: Checkout
-              uses: actions/checkout@v3
-              with:
-                ref: 'dev'
-            - name: Generate Release notes
-              if: ${{ github.event.inputs.releaseNoteUrl == '' }}
-              run: >
-                echo "${{ secrets.GITHUB_TOKEN }}" | gh auth login --with-token;
-                gh release view $(basename $(gh release create v${{ github.event.inputs.releaseVersion }} --title "Release ${{ github.event.inputs.releaseVersion }}" --draft --generate-notes)) > temp_change.md
-            - name: Use existing Release notes
-              if: ${{ github.event.inputs.releaseNoteUrl != '' }}
-              run: >
-                echo "${{ secrets.GITHUB_TOKEN }}" | gh auth login --with-token;
-                gh release view $(basename ${{ github.event.inputs.releaseNoteUrl }}) > temp_change.md
-            - name: Tweak changelogs
-              run: |
-                # Remove carriage returns to be able to run the script
-                sed -i 's/\r$//' .github/tweak_changelogs.sh
-                chmod +x .github/tweak_changelogs.sh
-                .github/tweak_changelogs.sh "v${{ github.event.inputs.releaseVersion }}"
-            - name: Create Pull Request
-              uses: peter-evans/create-pull-request@v5
-              with:
-                  draft: true
-                  title: Release ${{ github.event.inputs.releaseVersion }}
-                  branch: release-${{ github.event.inputs.releaseVersion }}
-                  body: |
-                      Draft release of ${{ github.event.inputs.releaseVersion }}.
+name: Build & Release
 
-                      Edits will be made as necessary to prepare the codebase for release.
-                  commit-message: 'Prepare release ${{ github.event.inputs.releaseVersion }}'
+on:
+  push:
+    branches: [dev]
+    paths-ignore:
+      - 'README_ja.md'
+      - 'docs/**'
+      - '.github/ISSUE_TEMPLATE/**'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run translate.py
+        run: python translate.py
+
+      - name: Get version info
+        id: ver
+        run: |
+          DATE=$(date +'%Y.%m.%d')
+          SHORT=$(git rev-parse --short HEAD)
+          # upstream の最新タグを取得して版数に含める
+          UPSTREAM_VER=$(git log --oneline --all | grep -oP 'v\d+\.\d+\.\d+' | head -1 || echo "unknown")
+          echo "date=${DATE}"           >> $GITHUB_OUTPUT
+          echo "short=${SHORT}"         >> $GITHUB_OUTPUT
+          echo "upstream=${UPSTREAM_VER}" >> $GITHUB_OUTPUT
+          echo "tag=ja-${DATE}-${SHORT}"  >> $GITHUB_OUTPUT
+
+      - name: Create Release ZIP
+        run: |
+          ZIP_NAME="PathOfBuilding-ja-${{ steps.ver.outputs.date }}.zip"
+          zip -r "$ZIP_NAME" \
+            src/ runtime/ runtime-win32.zip \
+            manifest.cfg manifest.xml changelog.txt \
+            README_ja.md \
+            --exclude "*.git*" \
+            --exclude "src/Export/*" \
+            --exclude "spec/*" \
+            --exclude "tests/*"
+          echo "zip_name=${ZIP_NAME}" >> $GITHUB_OUTPUT
+          ls -lh "$ZIP_NAME"
+        id: zip
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "PathOfBuilding 日本語版 ${{ steps.ver.outputs.date }} (based on upstream ${{ steps.ver.outputs.upstream }})"
+          body: |
+            ## PathOfBuilding 日本語版
+
+            upstream: PathOfBuildingCommunity/PathOfBuilding `${{ steps.ver.outputs.upstream }}`
+            ビルド日時: ${{ steps.ver.outputs.date }}
+            コミット: `${{ steps.ver.outputs.short }}`
+
+            ### インストール方法
+            1. `PathOfBuilding-ja-*.zip` をダウンロード
+            2. 既存の PathOfBuilding フォルダに上書き展開
+            3. `runtime/Path of Building.exe` を実行
+
+            > **注意**: 自動更新は upstream (英語版) に向いているため、
+            > 更新後に日本語が消える場合があります。
+            > 再度このリリースの ZIP で上書きしてください。
+
+            ### 翻訳状況
+            - UIテキスト（ボタン・ラベル）: 対応中
+            - スキル名・アイテム名: 準備中
+          files: ${{ steps.zip.outputs.zip_name }}
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Job summary
+        run: |
+          echo "### ✅ ビルド完了" >> $GITHUB_STEP_SUMMARY
+          echo "- ZIP: \`${{ steps.zip.outputs.zip_name }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- タグ: \`${{ steps.ver.outputs.tag }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Upstream: \`${{ steps.ver.outputs.upstream }}\`" >> $GITHUB_STEP_SUMMARY

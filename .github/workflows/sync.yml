@@ -1,0 +1,94 @@
+name: Sync upstream
+
+on:
+  schedule:
+    # 毎週月曜 3:00 UTC (JST 12:00) に自動実行
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      force_merge:
+        description: '競合があっても強制マージする (ours戦略)'
+        required: false
+        default: 'false'
+        type: boolean
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git
+        run: |
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name  "github-actions[bot]"
+
+      - name: Add upstream remote
+        run: |
+          git remote add upstream https://github.com/PathOfBuildingCommunity/PathOfBuilding.git || true
+          git fetch upstream dev --depth=50
+
+      - name: Get upstream latest commit
+        id: upstream
+        run: |
+          HASH=$(git rev-parse upstream/dev)
+          echo "hash=${HASH}" >> $GITHUB_OUTPUT
+          echo "Upstream latest: ${HASH}"
+
+      - name: Check if already up to date
+        id: check
+        run: |
+          MERGE_BASE=$(git merge-base HEAD upstream/dev)
+          if [ "$MERGE_BASE" = "$(git rev-parse upstream/dev)" ]; then
+            echo "up_to_date=true" >> $GITHUB_OUTPUT
+            echo "Already up to date."
+          else
+            echo "up_to_date=false" >> $GITHUB_OUTPUT
+            echo "Merge needed."
+          fi
+
+      - name: Merge upstream
+        if: steps.check.outputs.up_to_date == 'false'
+        run: |
+          # src/i18n/ と translate.py / .github/ は競合しても ours を優先
+          git merge upstream/dev \
+            --no-edit \
+            --strategy-option=patience \
+            -m "chore: sync upstream $(date +'%Y-%m-%d')" \
+            || true
+
+          # 翻訳ファイルが上書きされていたら復元
+          git checkout HEAD -- src/i18n/ translate.py .github/ README_ja.md 2>/dev/null || true
+
+          # 競合マーカーが残っているファイルを検出
+          CONFLICTS=$(git diff --name-only --diff-filter=U 2>/dev/null || true)
+          if [ -n "$CONFLICTS" ]; then
+            echo "::warning::競合ファイル:"
+            echo "$CONFLICTS"
+            # ours 戦略で強制解決
+            echo "$CONFLICTS" | xargs git checkout --ours 2>/dev/null || true
+            echo "$CONFLICTS" | xargs git add 2>/dev/null || true
+            git commit --no-edit -m "chore: resolve conflicts with ours strategy" || true
+          fi
+
+      - name: Push
+        if: steps.check.outputs.up_to_date == 'false'
+        run: git push origin dev
+
+      - name: Summary
+        run: |
+          echo "### Sync 完了" >> $GITHUB_STEP_SUMMARY
+          echo "- Upstream: PathOfBuildingCommunity/PathOfBuilding@dev" >> $GITHUB_STEP_SUMMARY
+          echo "- 最新コミット: ${{ steps.upstream.outputs.hash }}" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ steps.check.outputs.up_to_date }}" = "true" ]; then
+            echo "- 状態: すでに最新" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "- 状態: マージ完了" >> $GITHUB_STEP_SUMMARY
+          fi
